@@ -1,0 +1,48 @@
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+    volumes: ["redis-data:/data"]
+
+  api:
+    build: .
+    image: passwordless-auth:local
+    ports: ["3000:3000"]
+    env_file: [.env]
+    environment:
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  # Load test stack: docker compose --profile bench up -d api-bench && docker compose --profile bench run --rm k6
+  api-bench:
+    build: .
+    profiles: ["bench"]
+    environment:
+      NODE_ENV: development
+      REDIS_URL: redis://redis:6379
+      DEV_ECHO_OTP: "true"
+      SEED_SYNTHETIC_USERS: "5000"
+      OTP_REQUESTS_PER_WINDOW: "1000000"
+      IP_REQUESTS_PER_WINDOW: "1000000"
+    depends_on:
+      redis: { condition: service_healthy }
+
+  k6:
+    image: grafana/k6:latest
+    profiles: ["bench"]
+    environment:
+      BASE_URL: http://api-bench:3000
+      USERS: "5000"
+    volumes: ["./bench:/bench:ro"]
+    command: run /bench/k6-login.js
+    depends_on:
+      api-bench: { condition: service_healthy }
+
+volumes:
+  redis-data:

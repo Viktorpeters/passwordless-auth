@@ -1,0 +1,153 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint, type-check, test, build
+    runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - name: Tests (unit + e2e against real Redis) with coverage
+        run: npm run test:cov
+        env:
+          REDIS_URL: redis://localhost:6379
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: coverage/
+      - run: npm run build
+
+  image:
+    name: Build Docker image
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: passwordless-auth:ci
+          outputs: type=docker,dest=/tmp/image.tar
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: /tmp/image.tar
+          retention-days: 1
+
+  load-test:
+    name: k6 load test (full sign-in flow)
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: image, path: /tmp }
+      - run: docker load -i /tmp/image.tar
+      - name: Start Redis and the API in load-test mode
+        run: |
+          docker network create net
+          docker run -d --name redis --network net redis:7-alpine
+          docker run -d --name api --network net -p 3000:3000 \
+            -e NODE_ENV=development -e REDIS_URL=redis://redis:6379 \
+            -e DEV_ECHO_OTP=true -e SEED_SYNTHETIC_USERS=5000 \
+            -e OTP_REQUESTS_PER_WINDOW=1000000 -e IP_REQUESTS_PER_WINDOW=1000000 \
+            passwordless-auth:ci
+          for i in $(seq 1 30); do curl -fs http://localhost:3000/readyz && break; sleep 1; done
+      - name: Run k6 (thresholds fail the build)
+        run: |
+          docker run --rm --network host -v "$PWD/bench:/bench" -e BASE_URL=http://localhost:3000 -e USERS=5000 \
+            grafana/k6:latest run --summary-export=/bench/summary.json /bench/k6-login.js
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: k6-summary
+          path: bench/summary.json
+
+  dast:
+    name: OWASP ZAP API scan
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: image, path: /tmp }
+      - run: docker load -i /tmp/image.tar
+      - name: Start the API in production mode
+        run: |
+          docker network create net
+          docker run -d --name redis --network net redis:7-alpine
+          docker run -d --name api --network net -p 3000:3000 \
+            -e REDIS_URL=redis://redis:6379 \
+            -e JWT_SECRET=$(openssl rand -hex 32) -e OTP_PEPPER=$(openssl rand -hex 32) \
+            passwordless-auth:ci
+          for i in $(seq 1 30); do curl -fs http://localhost:3000/readyz && break; sleep 1; done
+      - name: ZAP baseline scan (report attached to the run)
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: http://localhost:3000/healthz
+          rules_file_name: .zap/rules.tsv
+          cmd_options: "-j"
+          allow_issue_writing: false
+
+  publish:
+    name: Publish image to GHCR
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [load-test, dast]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=main
+            type=sha
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: true
+          sbom: true
