@@ -35,7 +35,7 @@ jobs:
         run: npm run test:cov
         env:
           REDIS_URL: redis://localhost:6379
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: coverage
           path: coverage/
@@ -55,7 +55,7 @@ jobs:
           outputs: type=docker,dest=/tmp/image.tar
           cache-from: type=gha
           cache-to: type=gha,mode=max
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: image
           path: /tmp/image.tar
@@ -85,7 +85,7 @@ jobs:
           docker run --rm --network host -v "$PWD/bench:/bench" -e BASE_URL=http://localhost:3000 -e USERS=5000 \
             grafana/k6:latest run --summary-export=/bench/summary.json /bench/k6-login.js
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: k6-summary
           path: bench/summary.json
